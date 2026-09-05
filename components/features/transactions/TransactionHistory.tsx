@@ -1,6 +1,14 @@
 "use client";
 
-import { useState, useMemo, useEffect, useCallback, useRef } from "react";
+import {
+  useState,
+  useMemo,
+  useEffect,
+  useCallback,
+  useRef,
+  Suspense,
+} from "react";
+import { searchPayrollRuns } from "@/lib/payrollSearch";
 import {
   ArrowUpRight,
   ArrowDownLeft,
@@ -15,15 +23,42 @@ import {
   Trash2,
   Check,
   ExternalLink,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
+import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import { MOCK_TRANSACTIONS, MOCK_EMPLOYEES } from "@/lib/api/mockData";
 import type { PayrollTransaction } from "@/types";
 import TransactionDetailDrawer from "./TransactionDetailDrawer";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
+import StatusBadge from "@/components/ui/StatusBadge";
+import { PayrollLockIndicator } from "@/components/ui/PayrollLockIndicator";
 
 type StatusFilter = "all" | "verified" | "pending" | "failed" | "cancelled";
 
+// Helper to determine lock state based on transaction
+function getLockState(
+  tx: PayrollTransaction,
+): "signing" | "submission" | "confirmation" | "reconciliation" | null {
+  // Mock: In real app, would check tx flags/metadata
+  // For now, use status and simulate lock states
+  if (tx.status === "pending") {
+    // Simulate rotating lock states for pending transactions
+    const hash = tx.id.split("").reduce((acc, c) => acc + c.charCodeAt(0), 0);
+    const states: (
+      | "signing"
+      | "submission"
+      | "confirmation"
+      | "reconciliation"
+    )[] = ["signing", "submission", "confirmation", "reconciliation"];
+    return states[hash % states.length];
+  }
+  return null;
+}
+
 interface Filters {
+  /** Free-text search across run id, period, tx hash and status (#167). */
+  search: string;
   status: StatusFilter;
   employee: string;
   dateFrom: string;
@@ -39,6 +74,7 @@ interface SavedView {
 }
 
 const initialFilters: Filters = {
+  search: "",
   status: "all",
   employee: "",
   dateFrom: "",
@@ -94,30 +130,77 @@ function downloadCsv(csv: string, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-const STATUS_STYLES: Record<string, string> = {
-  verified: "bg-green-100 text-green-800",
-  pending: "bg-yellow-100 text-yellow-800",
-  failed: "bg-red-100 text-red-800",
-  cancelled: "bg-gray-100 text-gray-800",
-};
-
 interface TransactionHistoryProps {
   mode?: "history" | "archived";
 }
 
-function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
+function TransactionHistoryInner({
+  mode = "history",
+}: TransactionHistoryProps) {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+
   const [filters, setFilters] = useState<Filters>(initialFilters);
   const [showFilters, setShowFilters] = useState(false);
   const [selectedTransaction, setSelectedTransaction] =
     useState<PayrollTransaction | null>(null);
+  const [invalidTxId, setInvalidTxId] = useState<string | null>(null);
   const [detailDrawerOpen, setDetailDrawerOpen] = useState(false);
 
   const handleViewDetails = (transaction: PayrollTransaction) => {
     setSelectedTransaction(transaction);
+    setInvalidTxId(null);
     setDetailDrawerOpen(true);
+
+    const params = new URLSearchParams(searchParams.toString());
+    params.set("tx", transaction.id);
+    router.replace(`${pathname}?${params.toString()}`, { scroll: false });
   };
+
+  const handleDrawerOpenChange = (open: boolean) => {
+    setDetailDrawerOpen(open);
+    if (!open) {
+      setSelectedTransaction(null);
+      setInvalidTxId(null);
+
+      const params = new URLSearchParams(searchParams.toString());
+      if (params.has("tx")) {
+        params.delete("tx");
+        const query = params.toString();
+        router.replace(`${pathname}${query ? `?${query}` : ""}`, {
+          scroll: false,
+        });
+      }
+    }
+  };
+
+  const prevTxIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const txId = searchParams.get("tx");
+    if (txId !== prevTxIdRef.current) {
+      prevTxIdRef.current = txId;
+      if (txId) {
+        const foundTx = MOCK_TRANSACTIONS.find((t) => t.id === txId);
+        if (foundTx) {
+          setSelectedTransaction(foundTx);
+          setInvalidTxId(null);
+        } else {
+          setSelectedTransaction(null);
+          setInvalidTxId(txId);
+        }
+        setDetailDrawerOpen(true);
+      } else {
+        setDetailDrawerOpen(false);
+        setSelectedTransaction(null);
+        setInvalidTxId(null);
+      }
+    }
+  }, [searchParams]);
+
   const [isLoading, setIsLoading] = useState(
-    process.env.NODE_ENV === 'test' ? false : true
+    process.env.NODE_ENV === "test" ? false : true,
   );
 
   useEffect(() => {
@@ -136,9 +219,14 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
   const [renameValue, setRenameValue] = useState("");
 
   const filtered = useMemo(() => {
-    let results = MOCK_TRANSACTIONS.filter((t) => 
-      mode === "archived" ? t.isArchived : !t.isArchived
+    let results = MOCK_TRANSACTIONS.filter((t) =>
+      mode === "archived" ? t.isArchived : !t.isArchived,
     );
+
+    // #167: applied first so the structured filters below narrow the search
+    // result rather than the other way round — the counts shown next to each
+    // filter then describe what the user is actually looking at.
+    results = searchPayrollRuns(results, filters.search);
 
     if (filters.status !== "all") {
       results = results.filter((t) => t.status === filters.status);
@@ -168,9 +256,39 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
     }
 
     return results;
-  }, [filters]);
+  }, [filters, mode]);
+
+  const PAGE_SIZE = 10;
+  const [currentPage, setCurrentPage] = useState(1);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginated = useMemo(
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage],
+  );
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const isFirstPageRender = useRef(true);
+
+  // Reset to page 1 whenever the filtered result set changes shape.
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [filters, mode]);
+
+  // Scroll (and move focus for screen-reader users) back to the top of the
+  // list on every page change, since Prev/Next live at the bottom of a list
+  // that can be much taller than the viewport — otherwise the click leaves
+  // you scrolled past the rows that just changed underneath you.
+  useEffect(() => {
+    if (isFirstPageRender.current) {
+      isFirstPageRender.current = false;
+      return;
+    }
+    sectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    sectionRef.current?.focus({ preventScroll: true });
+  }, [safePage]);
 
   const activeFilterCount = [
+    !!filters.search.trim(),
     filters.status !== "all",
     !!filters.employee,
     !!filters.dateFrom,
@@ -201,13 +319,10 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
     setShowSaveDialog(false);
   }, [savingName, filters, savedViews.length, setSavedViews]);
 
-  const handleApplyView = useCallback(
-    (view: SavedView) => {
-      setFilters({ ...view.filters });
-      setShowSavedViews(false);
-    },
-    [],
-  );
+  const handleApplyView = useCallback((view: SavedView) => {
+    setFilters({ ...view.filters });
+    setShowSavedViews(false);
+  }, []);
 
   const handleDeleteView = useCallback(
     (id: string) => {
@@ -216,13 +331,10 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
     [setSavedViews],
   );
 
-  const handleStartRename = useCallback(
-    (view: SavedView) => {
-      setEditingViewId(view.id);
-      setRenameValue(view.name);
-    },
-    [],
-  );
+  const handleStartRename = useCallback((view: SavedView) => {
+    setEditingViewId(view.id);
+    setRenameValue(view.name);
+  }, []);
 
   const handleFinishRename = useCallback(
     (id: string) => {
@@ -246,7 +358,11 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
   );
 
   return (
-    <section aria-labelledby="transaction-history-heading">
+    <section
+      ref={sectionRef}
+      aria-labelledby="transaction-history-heading"
+      tabIndex={-1}
+    >
       <div className="bg-white rounded-lg shadow-sm overflow-hidden">
         {/* Header bar */}
         <div className="px-4 sm:px-6 py-4 border-b flex items-center justify-between gap-2">
@@ -304,12 +420,14 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                               type="text"
                               value={renameValue}
                               onChange={(e) => setRenameValue(e.target.value)}
-                                                              onKeyDown={(e) => {
-                                                                if (e.key === "Enter") handleFinishRename(view.id);
-                                                                if (e.key === "Escape") setEditingViewId(null);
-                                                              }}
-                                                              className="flex-1 min-w-0 rounded border border-gray-300 px-2 py-1 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                                                            />
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter")
+                                  handleFinishRename(view.id);
+                                if (e.key === "Escape") setEditingViewId(null);
+                              }}
+                              className="flex-1 min-w-0 rounded border border-gray-300 px-2 py-1 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                              
+                            />
                             <button
                               type="button"
                               onClick={() => handleFinishRename(view.id)}
@@ -357,15 +475,52 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
               )}
             </div>
 
+            {/* #167: always-visible search, separate from the collapsible
+                filter panel — finding a known run should not require opening
+                a panel first. */}
+            <div className="relative flex-1 min-w-[12rem] max-w-sm">
+              <label htmlFor="payroll-run-search" className="sr-only">
+                Search payroll runs
+              </label>
+              <input
+                id="payroll-run-search"
+                type="search"
+                value={filters.search}
+                onChange={(e) =>
+                  setFilters((prev) => ({ ...prev, search: e.target.value }))
+                }
+                placeholder="Search run id, period, tx hash, status..."
+                className="w-full pl-3 pr-8 py-1.5 rounded-md border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-gray-400"
+              />
+              {filters.search && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onClick={() =>
+                    setFilters((prev) => ({ ...prev, search: "" }))
+                  }
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => setShowFilters(!showFilters)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors ${
+                showFilters
+                  ? "bg-indigo-50 text-indigo-700"
+                  : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+              }`}
+              aria-expanded={showFilters}
+              aria-controls="filter-panel"
             >
               <Filter className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Filter</span>
+              Filters
               {activeFilterCount > 0 && (
-                <span className="ml-1 px-1.5 py-0.5 text-xs bg-gray-600 text-white rounded-full">
+                <span className="ml-1 px-1.5 py-0.5 text-xs bg-indigo-600 text-white rounded-full">
                   {activeFilterCount}
                 </span>
               )}
@@ -398,14 +553,20 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
             className="px-4 sm:px-6 py-4 bg-gray-50 border-b grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3"
           >
             <div>
-              <label htmlFor="filter-status" className="block text-xs font-medium text-gray-600 mb-1">
+              <label
+                htmlFor="filter-status"
+                className="block text-xs font-medium text-gray-600 mb-1"
+              >
                 Status
               </label>
               <select
                 id="filter-status"
                 value={filters.status}
                 onChange={(e) =>
-                  setFilters((f) => ({ ...f, status: e.target.value as StatusFilter }))
+                  setFilters((f) => ({
+                    ...f,
+                    status: e.target.value as StatusFilter,
+                  }))
                 }
                 className="w-full rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
               >
@@ -417,7 +578,10 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
               </select>
             </div>
             <div>
-              <label htmlFor="filter-employee" className="block text-xs font-medium text-gray-600 mb-1">
+              <label
+                htmlFor="filter-employee"
+                className="block text-xs font-medium text-gray-600 mb-1"
+              >
                 Employee
               </label>
               <input
@@ -425,37 +589,52 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                 type="text"
                 placeholder="Search name..."
                 value={filters.employee}
-                onChange={(e) => setFilters((f) => ({ ...f, employee: e.target.value }))}
+                onChange={(e) =>
+                  setFilters((f) => ({ ...f, employee: e.target.value }))
+                }
                 className="w-full rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
               />
             </div>
             <div>
-              <label htmlFor="filter-date-from" className="block text-xs font-medium text-gray-600 mb-1">
+              <label
+                htmlFor="filter-date-from"
+                className="block text-xs font-medium text-gray-600 mb-1"
+              >
                 From
               </label>
               <input
                 id="filter-date-from"
                 type="date"
                 value={filters.dateFrom}
-                onChange={(e) => setFilters((f) => ({ ...f, dateFrom: e.target.value }))}
+                onChange={(e) =>
+                  setFilters((f) => ({ ...f, dateFrom: e.target.value }))
+                }
                 className="w-full rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
               />
             </div>
             <div>
-              <label htmlFor="filter-date-to" className="block text-xs font-medium text-gray-600 mb-1">
+              <label
+                htmlFor="filter-date-to"
+                className="block text-xs font-medium text-gray-600 mb-1"
+              >
                 To
               </label>
               <input
                 id="filter-date-to"
                 type="date"
                 value={filters.dateTo}
-                onChange={(e) => setFilters((f) => ({ ...f, dateTo: e.target.value }))}
+                onChange={(e) =>
+                  setFilters((f) => ({ ...f, dateTo: e.target.value }))
+                }
                 className="w-full rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
               />
             </div>
             <div className="flex items-end gap-2">
               <div className="flex-1">
-                <label htmlFor="filter-payroll-run" className="block text-xs font-medium text-gray-600 mb-1">
+                <label
+                  htmlFor="filter-payroll-run"
+                  className="block text-xs font-medium text-gray-600 mb-1"
+                >
                   Payroll Run
                 </label>
                 <input
@@ -463,7 +642,9 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                   type="text"
                   placeholder="Run ID..."
                   value={filters.payrollRun}
-                  onChange={(e) => setFilters((f) => ({ ...f, payrollRun: e.target.value }))}
+                  onChange={(e) =>
+                    setFilters((f) => ({ ...f, payrollRun: e.target.value }))
+                  }
                   className="w-full rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                 />
               </div>
@@ -485,7 +666,8 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
         {hasFiltersApplied && (
           <div className="px-6 py-2 bg-indigo-50 border-b flex items-center justify-between">
             <p className="text-xs text-indigo-700">
-              {activeFilterCount} filter{activeFilterCount > 1 ? "s" : ""} active
+              {activeFilterCount} filter{activeFilterCount > 1 ? "s" : ""}{" "}
+              active
               {currentView && (
                 <span className="ml-1">
                   — matching view: <strong>{currentView.name}</strong>
@@ -508,6 +690,7 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                     }}
                     placeholder="View name..."
                     className="w-40 rounded border border-indigo-300 px-2 py-1 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    
                   />
                   <button
                     type="button"
@@ -552,16 +735,48 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
         )}
 
         {isLoading ? (
-          <div className="animate-pulse" role="status" aria-label="Loading transactions">
+          <div
+            className="animate-pulse"
+            role="status"
+            aria-label="Loading transactions"
+          >
             <table className="w-full text-left border-collapse">
               <thead className="bg-gray-50">
                 <tr>
-                  <th scope="col" className="px-6 py-3 text-xs font-medium text-gray-400 uppercase">Type</th>
-                  <th scope="col" className="px-6 py-3 text-xs font-medium text-gray-400 uppercase">Recipient</th>
-                  <th scope="col" className="px-6 py-3 text-xs font-medium text-gray-400 uppercase">Amount</th>
-                  <th scope="col" className="px-6 py-3 text-xs font-medium text-gray-400 uppercase">Status</th>
-                  <th scope="col" className="px-6 py-3 text-xs font-medium text-gray-400 uppercase">Date</th>
-                  <th scope="col" className="px-6 py-3 text-xs font-medium text-gray-400 uppercase">
+                  <th
+                    scope="col"
+                    className="px-6 py-3 text-xs font-medium text-gray-400 uppercase"
+                  >
+                    Type
+                  </th>
+                  <th
+                    scope="col"
+                    className="px-6 py-3 text-xs font-medium text-gray-400 uppercase"
+                  >
+                    Recipient
+                  </th>
+                  <th
+                    scope="col"
+                    className="px-6 py-3 text-xs font-medium text-gray-400 uppercase"
+                  >
+                    Amount
+                  </th>
+                  <th
+                    scope="col"
+                    className="px-6 py-3 text-xs font-medium text-gray-400 uppercase"
+                  >
+                    Status
+                  </th>
+                  <th
+                    scope="col"
+                    className="px-6 py-3 text-xs font-medium text-gray-400 uppercase"
+                  >
+                    Date
+                  </th>
+                  <th
+                    scope="col"
+                    className="px-6 py-3 text-xs font-medium text-gray-400 uppercase"
+                  >
                     <span className="sr-only">Actions</span>
                   </th>
                 </tr>
@@ -603,11 +818,11 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                   {hasFiltersApplied
                     ? "No transactions match the current filters. Try broadening your filter criteria."
                     : mode === "archived"
-                    ? "No archived payroll runs found. Payroll runs are archived after they are completed and superseded."
-                    : "No transactions yet. Process a payroll run to populate the transaction history."}
+                      ? "No archived payroll runs found. Payroll runs are archived after they are completed and superseded."
+                      : "No transactions yet. Process a payroll run to populate the transaction history."}
                 </li>
               ) : (
-                filtered.map((tx) => (
+                paginated.map((tx) => (
                   <li key={tx.id} className="px-4 py-4">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
@@ -624,18 +839,20 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                             />
                           )}
                           Payout · {tx.employeeCount} employees
+                          {getLockState(tx) && (
+                            <PayrollLockIndicator
+                              lockState={getLockState(tx)}
+                              showLabel={false}
+                              size="sm"
+                            />
+                          )}
                         </div>
                         <p className="text-xs text-gray-500 mt-1">
-                          ${tx.totalAmount.toLocaleString()} · {new Date(tx.createdAt).toLocaleDateString()}
+                          ${tx.totalAmount.toLocaleString()} ·{" "}
+                          {new Date(tx.createdAt).toLocaleDateString()}
                         </p>
                       </div>
-                      <span
-                        className={`flex-shrink-0 px-2 py-1 text-xs font-medium rounded-full ${
-                          STATUS_STYLES[tx.status] ?? "bg-gray-100 text-gray-600"
-                        }`}
-                      >
-                        {tx.status}
-                      </span>
+                      <StatusBadge status={tx.status} />
                     </div>
                     <div className="mt-3 flex gap-2">
                       <a
@@ -717,12 +934,12 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                       {hasFiltersApplied
                         ? "No transactions match the current filters. Try broadening your filter criteria."
                         : mode === "archived"
-                        ? "No archived payroll runs found. Payroll runs are archived after they are completed and superseded."
-                        : "No transactions yet. Process a payroll run to populate the transaction history."}
+                          ? "No archived payroll runs found. Payroll runs are archived after they are completed and superseded."
+                          : "No transactions yet. Process a payroll run to populate the transaction history."}
                     </td>
                   </tr>
                 ) : (
-                  filtered.map((tx) => (
+                  paginated.map((tx) => (
                     <tr key={tx.id}>
                       <td className="px-6 py-4 flex items-center">
                         {tx.totalAmount > 0 ? (
@@ -745,13 +962,16 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
                         ${tx.totalAmount.toLocaleString()}
                       </td>
                       <td className="px-6 py-4">
-                        <span
-                          className={`px-2 py-1 text-xs font-medium rounded-full ${
-                            STATUS_STYLES[tx.status] ?? "bg-gray-100 text-gray-600"
-                          }`}
-                        >
-                          {tx.status}
-                        </span>
+                        <StatusBadge status={tx.status} />
+                        {getLockState(tx) && (
+                          <div className="mt-2">
+                            <PayrollLockIndicator
+                              lockState={getLockState(tx)}
+                              showLabel={true}
+                              size="sm"
+                            />
+                          </div>
+                        )}
                       </td>
                       <td className="px-6 py-4 text-gray-600">
                         {new Date(tx.createdAt).toLocaleDateString()}
@@ -786,15 +1006,50 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
               </tbody>
             </table>
 
-            <div className="px-4 sm:px-6 py-3 border-t text-xs text-gray-500">
-              {(() => {
-                const poolSize = MOCK_TRANSACTIONS.filter((t) =>
-                  mode === "archived" ? t.isArchived : !t.isArchived
-                ).length;
-                return `Showing ${filtered.length} of ${poolSize} ${
-                  mode === "archived" ? "archived payrolls" : "transactions"
-                }`;
-              })()}
+            <div className="px-4 sm:px-6 py-3 border-t text-xs text-gray-500 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <span>
+                {(() => {
+                  const poolSize = MOCK_TRANSACTIONS.filter((t) =>
+                    mode === "archived" ? t.isArchived : !t.isArchived,
+                  ).length;
+                  return `Showing ${filtered.length} of ${poolSize} ${
+                    mode === "archived" ? "archived payrolls" : "transactions"
+                  }`;
+                })()}
+              </span>
+
+              {filtered.length > PAGE_SIZE && (
+                <div
+                  className="flex items-center gap-3"
+                  data-testid="transaction-history-pagination"
+                >
+                  <button
+                    type="button"
+                    disabled={safePage <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-gray-600 hover:bg-gray-100 disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+                    aria-label="Previous page"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    Prev
+                  </button>
+                  <span>
+                    Page {safePage} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePage >= totalPages}
+                    onClick={() =>
+                      setCurrentPage((p) => Math.min(totalPages, p + 1))
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-gray-600 hover:bg-gray-100 disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+                    aria-label="Next page"
+                  >
+                    Next
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
           </>
         )}
@@ -803,9 +1058,22 @@ function TransactionHistory({ mode = "history" }: TransactionHistoryProps) {
       <TransactionDetailDrawer
         transaction={selectedTransaction}
         open={detailDrawerOpen}
-        onOpenChange={setDetailDrawerOpen}
+        onOpenChange={handleDrawerOpenChange}
+        invalidTxId={invalidTxId}
       />
     </section>
+  );
+}
+
+function TransactionHistory(props: TransactionHistoryProps) {
+  return (
+    <Suspense
+      fallback={
+        <div className="animate-pulse h-96 bg-gray-100 rounded-lg"></div>
+      }
+    >
+      <TransactionHistoryInner {...props} />
+    </Suspense>
   );
 }
 

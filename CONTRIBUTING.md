@@ -16,7 +16,8 @@ pnpm dev
 ```bash
 pnpm dev          # Start dev server
 pnpm build        # Build for production
-pnpm lint         # Lint
+pnpm lint         # Lint Next.js/React
+pnpm lint:md      # Lint Markdown files
 pnpm test         # Run all unit tests
 pnpm test:smoke   # Run smoke tests for critical user journeys
 ```
@@ -40,10 +41,14 @@ Run them with `pnpm test:smoke`. CI runs these automatically on every push and P
 - **Styling** — Tailwind, accessibility
 - **Tests** — Component and E2E tests
 
+## Pull Requests
+
+Before opening a pull request, please review our [Issue Validation Checklist](docs/contributing/ISSUE_VALIDATION_CHECKLIST.md) to ensure your changes are ready for review.
+
 ## Issue Labels
 
 | Label | Points |
-|-------|--------|
+| ------- | -------- |
 | `good-first-issue` | 100 |
 | `medium` | 150 |
 | `high` | 200 |

@@ -15,22 +15,23 @@ import {
   LinkIcon,
   EyeOff,
   AlertTriangle,
+  Lock,
 } from "lucide-react";
 import { MOCK_EMPLOYEES, MOCK_PAYROLL_RUNS } from "@/lib/api/mockData";
-import type { PayrollRun } from "@/types/models";
+import type { PayrollRun, ProofReference } from "@/types/models";
+import StatusBadge from "@/components/ui/StatusBadge";
+import ProofFreshnessBadge from "@/components/features/proofs/ProofFreshnessBadge";
+import { evaluateProofFreshness } from "@/lib/formatting/proofFreshness";
+import PayrollApprovalAuditTrail from "./PayrollApprovalAuditTrail";
 import {
   classifyRun,
   formatPayrollDate,
   getRunDate,
   RUN_KIND_STYLES,
 } from "@/lib/payroll/scheduleUtils";
+import ReconciliationDiffPanel from "@/components/features/payroll/ReconciliationDiffPanel";
 
-const STATUS_STYLES: Record<string, string> = {
-  verified: "bg-green-100 text-green-800",
-  pending: "bg-yellow-100 text-yellow-800",
-  failed: "bg-red-100 text-red-800",
-  cancelled: "bg-gray-100 text-gray-800",
-};
+
 
 import type { LucideIcon } from "lucide-react";
 
@@ -45,11 +46,29 @@ export function findPayrollRun(id: string, runs = MOCK_PAYROLL_RUNS): PayrollRun
   return runs.find((run) => run.id === id);
 }
 
-interface PayrollRunDetailProps {
-  run?: PayrollRun;
+export type LockState = "submission" | "confirmation" | "reconciliation" | "cancellation" | null;
+
+export function getPayrollLockState(run: PayrollRun): LockState {
+  if (run.status === "cancelled") {
+    return "cancellation";
+  }
+  if (run.status === "pending") {
+    const txHash = run.transactionHash ?? run.txHash;
+    return txHash ? "confirmation" : "submission";
+  }
+  if (run.status === "verified") {
+    return "reconciliation";
+  }
+  return null;
 }
 
-export default function PayrollRunDetail({ run: propRun }: PayrollRunDetailProps = {}) {
+interface PayrollRunDetailProps {
+  run?: PayrollRun;
+  /** Optional proof metadata driving the freshness warning experience. */
+  proofReference?: ProofReference | null;
+}
+
+export default function PayrollRunDetail({ run: propRun, proofReference }: PayrollRunDetailProps = {}) {
   const router = useRouter();
   const params = useParams();
   const runId = params?.id as string;
@@ -130,6 +149,8 @@ export default function PayrollRunDetail({ run: propRun }: PayrollRunDetailProps
   const runDate = getRunDate(run);
   const StatusIcon = STATUS_ICONS[run.status] ?? Clock;
   const txHash = run.transactionHash ?? run.txHash;
+  const lockState = getPayrollLockState(run);
+  const freshness = evaluateProofFreshness({ reference: proofReference });
 
   return (
     <section aria-labelledby="payroll-run-detail-heading" className="space-y-6">
@@ -143,6 +164,31 @@ export default function PayrollRunDetail({ run: propRun }: PayrollRunDetailProps
           Back
         </button>
       </div>
+
+      {lockState && (
+        <div
+          role="alert"
+          aria-label={`Payroll Run Locked: ${lockState}`}
+          className="bg-amber-50 border border-amber-200 rounded-lg p-4 flex items-start gap-3"
+        >
+          <Lock className="w-5 h-5 text-amber-600 mt-0.5 shrink-0" aria-hidden="true" />
+          <div>
+            <h3 className="text-sm font-semibold text-amber-800 uppercase tracking-wider text-xs">
+              Payroll Run Locked ({lockState})
+            </h3>
+            <p className="text-sm text-amber-700 mt-1">
+              {lockState === "submission" &&
+                "This payroll run is locked for submission. The transaction details are finalized and cannot be edited while submission is in progress."}
+              {lockState === "confirmation" &&
+                "This payroll run is locked for confirmation. It is currently awaiting on-chain verification on the Stellar network. No edits are allowed."}
+              {lockState === "reconciliation" &&
+                "This payroll run is locked for reconciliation. The transaction is verified on-chain. Edits are disabled to preserve the audit trail."}
+              {lockState === "cancellation" &&
+                "This payroll run has been cancelled and is locked. No further modifications or processing can be performed."}
+            </p>
+          </div>
+        </div>
+      )}
 
       <header className="bg-white rounded-lg shadow-sm p-6">
         <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
@@ -166,24 +212,26 @@ export default function PayrollRunDetail({ run: propRun }: PayrollRunDetailProps
                 >
                   {kindStyles.label}
                 </span>
-                <span
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-medium ${
-                    STATUS_STYLES[run.status]
-                  }`}
-                >
-                  <StatusIcon className="w-3.5 h-3.5" aria-hidden="true" />
-                  {run.status.charAt(0).toUpperCase() + run.status.slice(1)}
-                </span>
+                <StatusBadge status={run.status} />
               </div>
             </div>
           </div>
-          {kind === "scheduled" && (
+          {kind === "scheduled" && !lockState && !freshness.blocksExecution && (
             <Link
               href="/payroll/execute"
               className="inline-flex items-center justify-center px-4 py-2 rounded-md bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 transition-colors shrink-0"
             >
               Process payroll
             </Link>
+          )}
+          {kind === "scheduled" && !lockState && freshness.blocksExecution && (
+            <span
+              data-testid="execution-blocked-by-proof"
+              role="alert"
+              className="inline-flex items-center justify-center px-4 py-2 rounded-md bg-gray-100 text-gray-500 text-sm font-medium cursor-not-allowed shrink-0"
+            >
+              Execution blocked — proof expired
+            </span>
           )}
         </div>
       </header>
@@ -229,6 +277,11 @@ export default function PayrollRunDetail({ run: propRun }: PayrollRunDetailProps
                 ? `${run.proof.slice(0, 12)}...${run.proof.slice(-8)}`
                 : "Pending generation"}
             </p>
+            {proofReference && (
+              <div className="mt-2">
+                <ProofFreshnessBadge reference={proofReference} />
+              </div>
+            )}
           </div>
         </div>
 
@@ -359,6 +412,10 @@ export default function PayrollRunDetail({ run: propRun }: PayrollRunDetailProps
         </div>
       </div>
 
+      {/* Approval Audit Trail */}
+      <PayrollApprovalAuditTrail payrollRunId={run.id} compact />
+      <ReconciliationDiffPanel run={run} employees={employeesInRun} />
+
       <div className="flex flex-wrap gap-3">
         <Link
           href="/history"
@@ -366,6 +423,14 @@ export default function PayrollRunDetail({ run: propRun }: PayrollRunDetailProps
         >
           View transaction history
         </Link>
+        {run.status === "verified" && (
+          <Link
+            href={`/payroll/receipts/${run.id}`}
+            className="inline-flex items-center px-4 py-2 rounded-md border border-gray-200 bg-white text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors"
+          >
+            View Receipt
+          </Link>
+        )}
       </div>
     </section>
   );

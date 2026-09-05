@@ -23,6 +23,30 @@ const localStorageMock = {
 
 Object.defineProperty(window, 'localStorage', { value: localStorageMock });
 
+// jsdom does not implement matchMedia, which responsive components rely on.
+Object.defineProperty(window, 'matchMedia', {
+  writable: true,
+  value: vi.fn().mockImplementation((query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  })),
+});
+
+// jsdom does not implement ResizeObserver, which Radix ScrollArea relies on.
+if (typeof globalThis.ResizeObserver === 'undefined') {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof globalThis.ResizeObserver;
+}
+
 vi.mock('next/navigation', () => ({
   usePathname: () => '/',
   useRouter: () => ({
@@ -35,3 +59,28 @@ vi.mock('next/navigation', () => ({
   useParams: () => ({}),
   useSearchParams: () => new URLSearchParams(),
 }));
+
+// Standardize host machine locale variation to en-US in testing environment
+const originalToLocaleDateString = Date.prototype.toLocaleDateString;
+Date.prototype.toLocaleDateString = function (
+  locales?: string | string[],
+  options?: Intl.DateTimeFormatOptions
+) {
+  return originalToLocaleDateString.call(this, locales === undefined ? 'en-US' : locales, options);
+};
+
+const originalToLocaleTimeString = Date.prototype.toLocaleTimeString;
+Date.prototype.toLocaleTimeString = function (
+  locales?: string | string[],
+  options?: Intl.DateTimeFormatOptions
+) {
+  return originalToLocaleTimeString.call(this, locales === undefined ? 'en-US' : locales, options);
+};
+
+const originalToLocaleString = Date.prototype.toLocaleString;
+Date.prototype.toLocaleString = function (
+  locales?: string | string[],
+  options?: Intl.DateTimeFormatOptions
+) {
+  return originalToLocaleString.call(this, locales === undefined ? 'en-US' : locales, options);
+};

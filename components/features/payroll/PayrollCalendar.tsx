@@ -1,23 +1,29 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  AlertCircle,
   Calendar,
   CheckCircle,
   ChevronLeft,
   ChevronRight,
+  ChevronRight as ChevronRightIcon,
   Clock,
   XCircle,
 } from "lucide-react";
 import { MOCK_PAYROLL_RUNS } from "@/lib/api/mockData";
 import type { PayrollRun } from "@/types/models";
 import EmptyState from "@/components/ui/EmptyState";
+import { useHelpDrawer, HELP_CONTENT } from "@/stores/helpDrawer";
+import PayrollDetailSheet from "@/components/features/payroll/PayrollDetailSheet";
 import {
   classifyRun,
   formatPayrollDate,
   formatPayrollMonthYear,
   getCalendarMonthDays,
+  getDominantRunKind,
+  getHeatmapIntensity,
   getNextUpcoming,
   getRunDate,
   groupRunsByDateKey,
@@ -39,6 +45,9 @@ function RunKindIcon({ kind }: { kind: RunScheduleKind }) {
   }
   if (kind === "failed") {
     return <XCircle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />;
+  }
+  if (kind === "pending_approval") {
+    return <AlertCircle className="w-4 h-4 text-purple-600 shrink-0" aria-hidden="true" />;
   }
   return <Clock className="w-4 h-4 text-yellow-600 shrink-0" aria-hidden="true" />;
 }
@@ -79,6 +88,36 @@ function RunListItem({ run }: { run: PayrollRun }) {
         </div>
         <ChevronRight className="w-4 h-4 text-gray-400 shrink-0 mt-0.5" aria-hidden="true" />
       </Link>
+    </li>
+  );
+}
+
+function MobileRunListItem({ run, onSelect }: { run: PayrollRun; onSelect: (run: PayrollRun) => void }) {
+  const kind = classifyRun(run);
+  const styles = RUN_KIND_STYLES[kind];
+  const date = getRunDate(run);
+
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={() => onSelect(run)}
+        className={`w-full flex items-start gap-3 p-4 rounded-lg border transition-colors hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 text-left ${styles.badge}`}
+      >
+        <RunKindIcon kind={kind} />
+        <div className="flex-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-gray-900">
+              {formatPayrollDate(date)}
+            </span>
+            <RunBadge kind={kind} />
+          </div>
+          <p className="text-sm text-gray-600 mt-0.5">
+            ${run.totalAmount.toLocaleString()} · {run.employeeCount} employees
+          </p>
+        </div>
+        <ChevronRightIcon className="w-4 h-4 text-gray-400 shrink-0 mt-0.5" aria-hidden="true" />
+      </button>
     </li>
   );
 }
@@ -136,9 +175,10 @@ function MonthCalendar({
   onPrevMonth: () => void;
   onNextMonth: () => void;
 }) {
-  const year = viewDate.getFullYear();
-  const month = viewDate.getMonth();
+  const year = viewDate.getUTCFullYear();
+  const month = viewDate.getUTCMonth();
   const days = getCalendarMonthDays(year, month);
+
   const todayKey = toDateKey(new Date());
 
   return (
@@ -178,7 +218,7 @@ function MonthCalendar({
             </div>
           ))}
         </div>
-        <div className="grid grid-cols-7 gap-1" role="grid" aria-label="Payroll calendar">
+        <div className="grid grid-cols-7 gap-1" role="grid" aria-label="Payroll calendar heatmap">
           {days.map((day, index) => {
             if (!day) {
               return <div key={`empty-${index}`} className="aspect-square" />;
@@ -187,14 +227,24 @@ function MonthCalendar({
             const dateKey = toDateKey(day);
             const dayRuns = runsByDate.get(dateKey) ?? [];
             const isToday = dateKey === todayKey;
+            const dominantKind = getDominantRunKind(dayRuns);
+            const intensity = getHeatmapIntensity(dayRuns);
+            const heatBg = dominantKind
+              ? RUN_KIND_STYLES[dominantKind].heatBg[Math.max(0, intensity - 1)]
+              : "";
+            const heatSummary = dayRuns.length
+              ? `, ${dayRuns.length} run${dayRuns.length > 1 ? "s" : ""} (${dominantKind ? RUN_KIND_STYLES[dominantKind].label.toLowerCase() : "activity"})`
+              : "";
 
             return (
               <div
                 key={dateKey}
                 role="gridcell"
-                className={`aspect-square p-1 rounded-md border ${
-                  isToday ? "border-indigo-300 bg-indigo-50/50" : "border-transparent"
-                } ${dayRuns.length > 0 ? "bg-gray-50" : ""}`}
+                aria-label={`${formatPayrollDate(day)}${heatSummary}`}
+                title={dayRuns.length ? `${dayRuns.length} run${dayRuns.length > 1 ? "s" : ""} on ${formatPayrollDate(day)}` : undefined}
+                className={`aspect-square p-1 rounded-md border transition-colors ${
+                  isToday ? "border-indigo-300" : "border-transparent"
+                } ${heatBg || (dayRuns.length === 0 ? "" : "bg-gray-50")}`}
               >
                 <span
                   className={`block text-xs font-medium mb-0.5 ${
@@ -231,12 +281,19 @@ function MonthCalendar({
             Scheduled
           </span>
           <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-purple-500" aria-hidden="true" />
+            Pending approval
+          </span>
+          <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-green-500" aria-hidden="true" />
             Completed
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-red-500" aria-hidden="true" />
             Failed
+          </span>
+          <span className="inline-flex items-center gap-1.5 ml-auto text-gray-400">
+            Darker = busier day
           </span>
         </div>
       </div>
@@ -245,6 +302,22 @@ function MonthCalendar({
 }
 
 function PayrollCalendar({ runs = MOCK_PAYROLL_RUNS }: PayrollCalendarProps) {
+  const [selectedRun, setSelectedRun] = useState<PayrollRun | null>(null);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const { openHelp } = useHelpDrawer();
+
+  const handleRunSelect = useCallback((run: PayrollRun) => {
+    setSelectedRun(run);
+    setSheetOpen(true);
+  }, []);
+
+  const handleSheetOpenChange = useCallback((open: boolean) => {
+    setSheetOpen(open);
+    if (!open) {
+      setSelectedRun(null);
+    }
+  }, []);
+
   const nextUp = useMemo(() => getNextUpcoming(runs), [runs]);
   const sortedRuns = useMemo(() => sortRunsForSchedule(runs), [runs]);
   const runsByDate = useMemo(() => groupRunsByDateKey(runs), [runs]);
@@ -259,12 +332,13 @@ function PayrollCalendar({ runs = MOCK_PAYROLL_RUNS }: PayrollCalendarProps) {
 
   const initialViewDate = nextUp ? getRunDate(nextUp) : new Date();
   const [viewDate, setViewDate] = useState(
-    () => new Date(initialViewDate.getFullYear(), initialViewDate.getMonth(), 1),
+    () => new Date(Date.UTC(initialViewDate.getUTCFullYear(), initialViewDate.getUTCMonth(), 1)),
   );
 
   const shiftMonth = (delta: number) => {
-    setViewDate((current) => new Date(current.getFullYear(), current.getMonth() + delta, 1));
+    setViewDate((current) => new Date(Date.UTC(current.getUTCFullYear(), current.getUTCMonth() + delta, 1)));
   };
+
 
   if (runs.length === 0) {
     return (
@@ -285,6 +359,13 @@ function PayrollCalendar({ runs = MOCK_PAYROLL_RUNS }: PayrollCalendarProps) {
             action={{
               label: "Start first payroll run",
               href: "/payroll/execute",
+            }}
+            secondaryAction={{
+              label: "View payroll guide",
+              onClick: () => {
+                const content = HELP_CONTENT.payroll;
+                if (content) openHelp("payroll", content);
+              },
             }}
           />
         </div>
@@ -323,7 +404,7 @@ function PayrollCalendar({ runs = MOCK_PAYROLL_RUNS }: PayrollCalendarProps) {
         </div>
         <ul className="divide-y divide-gray-100 p-3 space-y-2">
           {sortedRuns.map((run) => (
-            <RunListItem key={run.id} run={run} />
+            <MobileRunListItem key={run.id} run={run} onSelect={handleRunSelect} />
           ))}
         </ul>
       </div>
@@ -403,6 +484,12 @@ function PayrollCalendar({ runs = MOCK_PAYROLL_RUNS }: PayrollCalendarProps) {
           </ul>
         </div>
       )}
+
+      <PayrollDetailSheet
+        run={selectedRun}
+        open={sheetOpen}
+        onOpenChange={handleSheetOpenChange}
+      />
     </section>
   );
 }
